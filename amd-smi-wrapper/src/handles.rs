@@ -1,8 +1,13 @@
 //! Handles used to manipulate the devices.
 
 use std::{
+    cell::RefCell,
+    collections::{HashMap, hash_map::Entry},
     ffi::c_char,
+    fs::File,
+    io::{self, Read, Seek},
     mem::MaybeUninit,
+    path::Path,
     ptr::{self},
 };
 
@@ -16,7 +21,9 @@ use crate::{
     utils::c_buffer_to_string,
 };
 
-use amd_smi_wrapper_sys::versions::stable::{self, amdsmi_processor_handle, amdsmi_socket_handle};
+use amd_smi_wrapper_sys::versions::stable::{
+    self, AMDSMI_STATUS_SUCCESS, amdsmi_processor_handle, amdsmi_socket_handle,
+};
 
 #[cfg(feature = "mock")]
 use mockall::automock;
@@ -26,9 +33,150 @@ pub struct AmdSocketHandle {
     pub(crate) inner: amdsmi_socket_handle,
 }
 
+/// Collects measurements from `memory.current`.
+#[derive(Debug)]
+pub struct KfdFile {
+    file: File,
+}
+
+impl KfdFile {
+    pub fn new<P: AsRef<Path> + 'static>(path: P) -> io::Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self { file })
+    }
+
+    /// Collects measurements from the underlying "file", using `io_buf` as an intermediary I/O buffer.
+    pub(crate) fn measure(&mut self, io_buf: &mut Vec<u8>) -> io::Result<u64> {
+        io_buf.clear();
+        self.file.rewind()?;
+        self.file.read_to_end(io_buf)?;
+        unsafe { parse_single_u64(io_buf) }
+    }
+
+    /// Creates the path to the file containing the `vram` value.
+    fn build_vram_path(root: &String, pid: u32, kfd_id: u64) -> String {
+        format!("{root}/{pid}/vram_{kfd_id}")
+    }
+
+    /// Creates the path to the file containing the `occupancy` value.
+    fn build_occupancy_path(root: &String, pid: u32, kfd_id: u64) -> String {
+        format!("{root}/{pid}/stats_{kfd_id}/cu_occupancy")
+    }
+
+    /// Creates the path to the file containing the `evicted_ms` value.
+    fn build_evicted_ms_path(root: &String, pid: u32, kfd_id: u64) -> String {
+        format!("{root}/{pid}/stats_{kfd_id}/evicted_ms")
+    }
+
+    /// Creates the path to the file containing the `sdma` value.
+    fn build_sdma_path(root: &String, pid: u32, kfd_id: u64) -> String {
+        format!("{root}/{pid}/sdma_{kfd_id}")
+    }
+}
+
+/// Parses a single `u64` value from `io_buf`.
+///
+/// # Safety
+/// The bytes passed in must be valid UTF-8.
+pub unsafe fn parse_single_u64(io_buf: &[u8]) -> io::Result<u64> {
+    let content = unsafe { std::str::from_utf8_unchecked(io_buf.trim_ascii_end()) };
+    let value: u64 = content
+        .parse()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    Ok(value)
+}
+
+pub struct KfdCache {
+    root: String,
+    kfd_files: RefCell<HashMap<String, KfdFile>>,
+    pub(crate) kfd_id: Option<u64>,
+}
+
+impl KfdCache {
+    pub fn new(kfd_id: Option<u64>) -> Self {
+        Self {
+            root: Self::build_sysfs_path(),
+            kfd_files: RefCell::new(HashMap::new()),
+            kfd_id,
+        }
+    }
+
+    /// Mocks the root in the sysfs for tests.
+    #[cfg(test)]
+    pub fn new_in(root: &Path, kfd_id: u64) -> Self {
+        Self {
+            root: root.to_str().unwrap().to_string(),
+            kfd_files: RefCell::default(),
+            kfd_id: Some(kfd_id),
+        }
+    }
+
+    /// Creates the root of the path in the sysfs where values can then be found and read.
+    fn build_sysfs_path() -> String {
+        "/sys/class/kfd/kfd/proc".to_string()
+    }
+
+    fn read_or_create(&self, path: String, io_buf: &mut Vec<u8>) -> Result<u64, std::io::Error> {
+        let mut files = self.kfd_files.borrow_mut();
+        let kfd_file = match files.entry(path) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let f = KfdFile::new(e.key().clone())?;
+                e.insert(f)
+            }
+        };
+        kfd_file.measure(io_buf)
+    }
+
+    /// Returns the current `occupancy` of the process `pid` on the GPU with id `kfd_id`.
+    pub fn get_occupancy(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error> {
+        let path = KfdFile::build_occupancy_path(&self.root, pid, kfd_id);
+        self.read_or_create(path, io_buf)
+    }
+
+    /// Returns the current `vram` of the process `pid` on the GPU with id `kfd_id`.
+    pub fn get_vram(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error> {
+        let path = KfdFile::build_vram_path(&self.root, pid, kfd_id);
+        self.read_or_create(path, io_buf)
+    }
+
+    /// Returns the current `evicted_time` of the process `pid` on the GPU with id `kfd_id`.
+    pub fn get_evicted_ms(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error> {
+        let path = KfdFile::build_evicted_ms_path(&self.root, pid, kfd_id);
+        self.read_or_create(path, io_buf)
+    }
+
+    /// Returns the current `sdma` of the process `pid` on the GPU with id `kfd_id`.
+    pub fn get_sdma(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error> {
+        let path = KfdFile::build_sdma_path(&self.root, pid, kfd_id);
+        self.read_or_create(path, io_buf)
+    }
+}
+
 pub struct AmdProcessorHandle {
     pub(crate) amdsmi: AmdSmi,
     pub(crate) inner: amdsmi_processor_handle,
+    pub(crate) kfd_cache: KfdCache,
 }
 
 /// Handle to a socket in the system.
@@ -49,7 +197,7 @@ impl SocketHandle for AmdSocketHandle {
 
         // Query the number of processor handles for the given socket.
         // SAFETY: According the AMD-SMI library documentation, passing `null_mut()` is safe which sets `processor_count` to the number of processors available for this socket.
-        let result = unsafe {
+        let result: stable::amdsmi_status_t = unsafe {
             self.amdsmi
                 .shared
                 .inner
@@ -79,11 +227,44 @@ impl SocketHandle for AmdSocketHandle {
         self.amdsmi.check_status(result)?;
 
         processor_handles.truncate(processor_count as usize);
+
         Ok(processor_handles
             .into_iter()
-            .map(|s| AmdProcessorHandle {
-                amdsmi: self.amdsmi.clone(),
-                inner: s,
+            .map(|s| {
+                let mut kfd = stable::amdsmi_kfd_info_t {
+                    kfd_id: 0,
+                    node_id: 0,
+                    current_partition_id: 0,
+                    reserved: [0; 12],
+                };
+                let status = unsafe {
+                    self.amdsmi
+                        .clone()
+                        .shared
+                        .inner
+                        .lib_stable
+                        .amdsmi_get_gpu_kfd_info(s, &mut kfd)
+                };
+                let kfd_id = match status {
+                    AMDSMI_STATUS_SUCCESS => {
+                        log::debug!("amdsmi_get_gpu_kfd_info success: got {kfd:?}");
+                        Some(kfd.kfd_id)
+                    }
+                    // only log the error, to keep running.
+                    err => {
+                        log::error!(
+                            "Error fetching kfd_id. Some per process metrics will be missing: {}",
+                            self.amdsmi.clone().build_error(err)
+                        );
+                        None
+                    }
+                };
+
+                AmdProcessorHandle {
+                    amdsmi: self.amdsmi.clone(),
+                    inner: s,
+                    kfd_cache: KfdCache::new(kfd_id),
+                }
             })
             .collect())
     }
@@ -155,6 +336,28 @@ pub trait ProcessorHandle {
         sensor_type: AmdVoltageType,
         metric: AmdVoltageMetric,
     ) -> Result<i64, AmdError>;
+
+    /// Returns the current `occupancy` of the process `pid` on the GPU with id `kfd_id`.
+    fn get_occupancy(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error>;
+
+    /// Returns the current `vram` of the process `pid` on the GPU with id `kfd_id`.
+    fn get_vram(&self, pid: u32, kfd_id: u64, io_buf: &mut Vec<u8>) -> Result<u64, std::io::Error>;
+
+    /// Returns the current `evicted_time` of the process `pid` on the GPU with id `kfd_id`.
+    fn get_evicted_ms(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error>;
+
+    /// Returns the current `sdma` of the process `pid` on the GPU with id `kfd_id`.
+    fn get_sdma(&self, pid: u32, kfd_id: u64, io_buf: &mut Vec<u8>) -> Result<u64, std::io::Error>;
 }
 
 impl ProcessorHandle for AmdProcessorHandle {
@@ -360,5 +563,135 @@ impl ProcessorHandle for AmdProcessorHandle {
 
         let uuid = c_buffer_to_string(uuid_buffer.as_slice());
         Ok(uuid)
+    }
+
+    fn get_occupancy(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error> {
+        self.kfd_cache.get_occupancy(pid, kfd_id, io_buf)
+    }
+
+    fn get_vram(&self, pid: u32, kfd_id: u64, io_buf: &mut Vec<u8>) -> Result<u64, std::io::Error> {
+        self.kfd_cache.get_vram(pid, kfd_id, io_buf)
+    }
+
+    fn get_evicted_ms(
+        &self,
+        pid: u32,
+        kfd_id: u64,
+        io_buf: &mut Vec<u8>,
+    ) -> Result<u64, std::io::Error> {
+        self.kfd_cache.get_evicted_ms(pid, kfd_id, io_buf)
+    }
+
+    fn get_sdma(&self, pid: u32, kfd_id: u64, io_buf: &mut Vec<u8>) -> Result<u64, std::io::Error> {
+        self.kfd_cache.get_sdma(pid, kfd_id, io_buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::NamedTempFile;
+
+    use super::*;
+    use std::io::Write;
+
+    /// Checks that the path built in the sysfs is correct for each metric.
+    #[test]
+    fn test_kfd_file_paths() {
+        let pid = 1;
+        let kfd_id = 12345;
+
+        let sysfs_path = KfdCache::build_sysfs_path();
+
+        assert_eq!(
+            KfdFile::build_occupancy_path(&sysfs_path, pid, kfd_id),
+            format!("/sys/class/kfd/kfd/proc/{pid}/stats_{kfd_id}/cu_occupancy")
+        );
+
+        assert_eq!(
+            KfdFile::build_vram_path(&sysfs_path, pid, kfd_id),
+            format!("/sys/class/kfd/kfd/proc/{pid}/vram_{kfd_id}")
+        );
+
+        assert_eq!(
+            KfdFile::build_evicted_ms_path(&sysfs_path, pid, kfd_id),
+            format!("/sys/class/kfd/kfd/proc/{pid}/stats_{kfd_id}/evicted_ms")
+        );
+
+        assert_eq!(
+            KfdFile::build_sdma_path(&sysfs_path, pid, kfd_id),
+            format!("/sys/class/kfd/kfd/proc/{pid}/sdma_{kfd_id}")
+        );
+    }
+
+    /// Checks that files are only opened once then read for each process and GPU.
+    #[test]
+    fn test_read_or_create_kfd_caching_behavior() {
+        let mock_kfd_id = Some(12345);
+        let kfd_cache = KfdCache::new(mock_kfd_id);
+
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write(b"42").unwrap();
+        let test_path = temp_file.path().to_str().unwrap();
+        let mut io_buf = vec![0u8; 128];
+
+        let first_result = kfd_cache.read_or_create(test_path.to_string(), &mut io_buf);
+        assert!(first_result.is_ok(), "First call should succeed");
+        assert_eq!(first_result.unwrap(), 42);
+
+        assert_eq!(
+            kfd_cache.kfd_files.borrow().len(),
+            1,
+            "Map should contain 1 file"
+        );
+        assert!(kfd_cache.kfd_files.borrow().contains_key(test_path));
+
+        let second_result = kfd_cache.read_or_create(test_path.to_string(), &mut io_buf);
+        assert!(second_result.is_ok(), "Second call should succeed");
+        assert_eq!(second_result.unwrap(), 42);
+
+        assert_eq!(
+            kfd_cache.kfd_files.borrow().len(),
+            1,
+            "Map size should still be 1"
+        );
+
+        let mut other_file = NamedTempFile::new().unwrap();
+        other_file.write(b"43").unwrap();
+        let other_path = other_file.path().to_str().unwrap();
+        let third_result = kfd_cache.read_or_create(other_path.to_string(), &mut io_buf);
+        assert!(third_result.is_ok());
+        assert_eq!(third_result.unwrap(), 43);
+
+        assert_eq!(
+            kfd_cache.kfd_files.borrow().len(),
+            2,
+            "Map should contain 2 files"
+        );
+        assert!(
+            kfd_cache.kfd_files.borrow().contains_key(test_path)
+                && kfd_cache.kfd_files.borrow().contains_key(other_path)
+        );
+    }
+
+    /// Checks that measures are correctly read from files.
+    #[test]
+    fn test_kfd_file_measure() -> std::io::Result<()> {
+        let mut temp_file = NamedTempFile::new()?;
+        writeln!(temp_file, "42")?;
+
+        let mut kfd_file = KfdFile::new(temp_file.path().to_str().unwrap().to_string())?;
+
+        let mut io_buf = Vec::new();
+
+        let result = kfd_file.measure(&mut io_buf)?;
+
+        assert_eq!(result, 42);
+
+        Ok(())
     }
 }

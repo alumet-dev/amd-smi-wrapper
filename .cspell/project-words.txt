@@ -2,3 +2,4 @@ amdsmi
 asic
 Navi
 rocm
+sysfs

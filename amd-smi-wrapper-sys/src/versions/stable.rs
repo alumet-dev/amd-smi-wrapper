@@ -112,6 +112,27 @@ impl amdsmi_temperature_type_t {
 pub struct amdsmi_temperature_type_t(pub ::std::os::raw::c_uint);
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct amdsmi_kfd_info_t {
+    pub kfd_id: u64,
+    pub node_id: u32,
+    pub current_partition_id: u32,
+    pub reserved: [u32; 12usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of amdsmi_kfd_info_t"][::std::mem::size_of::<amdsmi_kfd_info_t>() - 64usize];
+    ["Alignment of amdsmi_kfd_info_t"][::std::mem::align_of::<amdsmi_kfd_info_t>() - 8usize];
+    ["Offset of field: amdsmi_kfd_info_t::kfd_id"]
+        [::std::mem::offset_of!(amdsmi_kfd_info_t, kfd_id) - 0usize];
+    ["Offset of field: amdsmi_kfd_info_t::node_id"]
+        [::std::mem::offset_of!(amdsmi_kfd_info_t, node_id) - 8usize];
+    ["Offset of field: amdsmi_kfd_info_t::current_partition_id"]
+        [::std::mem::offset_of!(amdsmi_kfd_info_t, current_partition_id) - 12usize];
+    ["Offset of field: amdsmi_kfd_info_t::reserved"]
+        [::std::mem::offset_of!(amdsmi_kfd_info_t, reserved) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct amdsmi_clk_info_t {
     pub clk: u32,
     pub min_clk: u32,
@@ -393,6 +414,13 @@ pub struct libamd_smi {
         ) -> amdsmi_status_t,
         ::libloading::Error,
     >,
+    pub amdsmi_get_gpu_kfd_info: Result<
+        unsafe extern "C" fn(
+            processor_handle: amdsmi_processor_handle,
+            info: *mut amdsmi_kfd_info_t,
+        ) -> amdsmi_status_t,
+        ::libloading::Error,
+    >,
     pub amdsmi_get_gpu_activity: Result<
         unsafe extern "C" fn(
             processor_handle: amdsmi_processor_handle,
@@ -472,6 +500,7 @@ impl libamd_smi {
             .get(b"amdsmi_get_gpu_device_uuid\0")
             .map(|sym| *sym);
         let amdsmi_get_gpu_asic_info = __library.get(b"amdsmi_get_gpu_asic_info\0").map(|sym| *sym);
+        let amdsmi_get_gpu_kfd_info = __library.get(b"amdsmi_get_gpu_kfd_info\0").map(|sym| *sym);
         let amdsmi_get_gpu_activity = __library.get(b"amdsmi_get_gpu_activity\0").map(|sym| *sym);
         let amdsmi_get_power_info = __library.get(b"amdsmi_get_power_info\0").map(|sym| *sym);
         let amdsmi_is_gpu_power_management_enabled = __library
@@ -497,6 +526,7 @@ impl libamd_smi {
             amdsmi_status_code_to_string,
             amdsmi_get_gpu_device_uuid,
             amdsmi_get_gpu_asic_info,
+            amdsmi_get_gpu_kfd_info,
             amdsmi_get_gpu_activity,
             amdsmi_get_power_info,
             amdsmi_is_gpu_power_management_enabled,
@@ -676,6 +706,17 @@ impl libamd_smi {
     ) -> amdsmi_status_t {
         (self
             .amdsmi_get_gpu_asic_info
+            .as_ref()
+            .expect("Expected function, got error."))(processor_handle, info)
+    }
+    #[doc = "```text\n  @brief          Returns the KFD (Kernel Fusion Driver) information for the device\n\n  @platform{gpu_bm_linux}  @platform{guest_1vf}  @platform{guest_mvf}\n\n  @details        This function returns KFD information populated into the amdsmi_kfd_info_t.\n                  This contains the kfd_id and node_id which allow for the ID and\n                  index of this device in the KFD.\n\n  @param[in]      processor_handle Device which to query\n\n  @param[out]     info Reference to kfd information structure.\n                  Must be allocated by user.\n\n  @return ::amdsmi_status_t | ::AMDSMI_STATUS_SUCCESS on success, non-zero on fail\n```"]
+    pub unsafe fn amdsmi_get_gpu_kfd_info(
+        &self,
+        processor_handle: amdsmi_processor_handle,
+        info: *mut amdsmi_kfd_info_t,
+    ) -> amdsmi_status_t {
+        (self
+            .amdsmi_get_gpu_kfd_info
             .as_ref()
             .expect("Expected function, got error."))(processor_handle, info)
     }

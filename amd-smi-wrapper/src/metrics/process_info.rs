@@ -8,7 +8,10 @@ use amd_smi_wrapper_sys::{
     },
 };
 
-use crate::{handles::AmdProcessorHandle, utils::c_buffer_to_string};
+use crate::{
+    handles::{AmdProcessorHandle, ProcessorHandle},
+    utils::c_buffer_to_string,
+};
 
 /// Statistics about a running process, see `amdsmi_proc_info_t`.
 #[derive(Debug, Default, Clone)]
@@ -47,6 +50,14 @@ pub struct AmdProcessMemoryUsage {
     pub cpu_mem: u64,
     /// Process VRAM memory usage in Bytes.
     pub vram_mem: u64,
+}
+
+/// Contains the KFD (Kernel Fusion Driver) information for the device, useful to identify each device.
+pub struct AmdKFDInfo {
+    pub kfd_id: u64,
+    pub node_id: u32,
+    pub current_partition_id: u32,
+    pub reserved: [u32; 12usize],
 }
 
 impl AmdProcessInfo {
@@ -158,7 +169,35 @@ impl AmdProcessInfo {
                 break;
             }
         }
-        Ok(list.into_high_level())
+
+        let mut list_high_level = list.into_high_level();
+
+        if let Some(kfd_id) = handle.kfd_cache.kfd_id {
+            let mut io_buf: Vec<u8> = Vec::new();
+            for proc in &mut list_high_level {
+                match handle.get_occupancy(proc.pid, kfd_id, &mut io_buf) {
+                    Ok(occupancy) => {
+                        if let Ok(v) = occupancy.try_into() {
+                            proc.cu_occupancy = Some(v);
+                        }
+                    }
+                    Err(e) => log::error!("Error reading occupancy value : {e}"),
+                }
+                match handle.get_vram(proc.pid, kfd_id, &mut io_buf) {
+                    Ok(vram) => proc.memory_usage.vram_mem = vram,
+                    Err(e) => log::error!("Error reading vram value : {e}"),
+                }
+                match handle.get_evicted_ms(proc.pid, kfd_id, &mut io_buf) {
+                    Ok(evicted_time) => {
+                        if let Ok(v) = evicted_time.try_into() {
+                            proc.evicted_time = Some(v);
+                        }
+                    }
+                    Err(e) => log::error!("Error reading evicted_time value : {e}"),
+                }
+            }
+        }
+        Ok(list_high_level)
     }
 }
 

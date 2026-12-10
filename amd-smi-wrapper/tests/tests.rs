@@ -1,5 +1,6 @@
+use amd_smi_wrapper::AmdInterface;
 use amd_smi_wrapper::{
-    AmdInitFlags, AmdInterface, AmdSmi,
+    AmdInitFlags, AmdSmi,
     handles::{ProcessorHandle, SocketHandle},
 };
 
