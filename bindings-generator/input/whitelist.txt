@@ -14,6 +14,7 @@ amdsmi_engine_usage_t
 amdsmi_get_processor_handles
 amdsmi_get_socket_handles
 amdsmi_init_flags_t
+amdsmi_kfd_info_t
 amdsmi_power_info_t
 amdsmi_proc_info_t
 amdsmi_proc_info_t_engine_usage_
@@ -34,6 +35,7 @@ amdsmi_get_gpu_activity
 amdsmi_get_gpu_asic_info
 amdsmi_get_gpu_device_uuid
 amdsmi_get_gpu_fan_speed
+amdsmi_get_gpu_kfd_info
 amdsmi_get_gpu_memory_usage
 amdsmi_get_gpu_pci_throughput
 amdsmi_get_gpu_process_list

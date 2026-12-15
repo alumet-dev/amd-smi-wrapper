@@ -8,7 +8,10 @@ use amd_smi_wrapper_sys::{
     },
 };
 
-use crate::{handles::AmdProcessorHandle, utils::c_buffer_to_string};
+use crate::{
+    handles::{AmdProcessorHandle, ProcessorHandle},
+    utils::c_buffer_to_string,
+};
 
 /// Statistics about a running process, see `amdsmi_proc_info_t`.
 #[derive(Debug, Default, Clone)]
@@ -130,6 +133,9 @@ impl AmdProcessInfo {
             ProcList::new_zeroed(&handle.amdsmi.shared.inner.lib_versioned, INITIAL_CAPACITY);
         let mut count = INITIAL_CAPACITY as u32;
         let mut tries = 0;
+        // First method of retrieving per process metrics : `amdsmi_get_gpu_process_list`.
+        // This method is buggy in some versions of AMD smi and may not report correct values.
+        // See these two issues : https://github.com/ROCm/rocm-systems/issues/16501 and https://github.com/ROCm/rocm-systems/issues/16500
         loop {
             let res = unsafe {
                 handle
@@ -158,7 +164,36 @@ impl AmdProcessInfo {
                 break;
             }
         }
-        Ok(list.into_high_level())
+
+        let mut list_high_level = list.into_high_level();
+
+        // Second method: reading the files from the sysfs provided by the driver.
+        if let Some(kfd_id) = handle.kfd_cache.kfd_id {
+            let mut io_buf: Vec<u8> = Vec::new();
+            for proc in &mut list_high_level {
+                match handle.get_occupancy(proc.pid, kfd_id, &mut io_buf) {
+                    Ok(occupancy) => {
+                        if let Ok(v) = occupancy.try_into() {
+                            proc.cu_occupancy = Some(v);
+                        }
+                    }
+                    Err(e) => log::error!("Error reading occupancy value : {e}"),
+                }
+                match handle.get_vram(proc.pid, kfd_id, &mut io_buf) {
+                    Ok(vram) => proc.memory_usage.vram_mem = vram,
+                    Err(e) => log::error!("Error reading vram value : {e}"),
+                }
+                match handle.get_evicted_ms(proc.pid, kfd_id, &mut io_buf) {
+                    Ok(evicted_time) => {
+                        if let Ok(v) = evicted_time.try_into() {
+                            proc.evicted_time = Some(v);
+                        }
+                    }
+                    Err(e) => log::error!("Error reading evicted_time value : {e}"),
+                }
+            }
+        }
+        Ok(list_high_level)
     }
 }
 
